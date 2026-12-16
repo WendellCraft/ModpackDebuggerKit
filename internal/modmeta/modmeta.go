@@ -196,19 +196,26 @@ func processZip(zr *zip.Reader, fileName, pathKey string, nested bool, depth int
 	case files["fabric.mod.json"] != nil:
 		mods, nestedPaths = parseFabricFile(files["fabric.mod.json"], pathKey, res)
 	case files["META-INF/neoforge.mods.toml"] != nil:
-		mods = parseForgeFile(files["META-INF/neoforge.mods.toml"], LoaderNeoForge, pathKey, res)
+		mods = parseForgeFile(files["META-INF/neoforge.mods.toml"], LoaderNeoForge, pathKey, fileName, res)
 		nestedPaths = jarJarEntries(files)
 	case files["META-INF/mods.toml"] != nil:
-		mods = parseForgeFile(files["META-INF/mods.toml"], LoaderForge, pathKey, res)
+		mods = parseForgeFile(files["META-INF/mods.toml"], LoaderForge, pathKey, fileName, res)
 		nestedPaths = jarJarEntries(files)
 	case files["mcmod.info"] != nil:
 		mods = parseLegacyFile(files["mcmod.info"], pathKey, res)
 	default:
-		res.Warnings = append(res.Warnings, Warning{
-			FileName: pathKey,
-			Reason:   "未找到可识别的模组元数据",
-		})
-		mods = []ModInfo{{Loader: LoaderUnknown}}
+		// Fat wrapper jars (for example kotlinforforge-*-all.jar and
+		// Connector-*.jar) keep the real mod metadata only inside
+		// META-INF/jarjar/. Scan those nested jars instead of reporting the
+		// wrapper itself as an unknown mod.
+		nestedPaths = jarJarEntries(files)
+		if len(nestedPaths) == 0 && !nested {
+			res.Warnings = append(res.Warnings, Warning{
+				FileName: pathKey,
+				Reason:   "未找到可识别的模组元数据",
+			})
+			mods = []ModInfo{{Loader: LoaderUnknown}}
+		}
 	}
 
 	for i := range mods {
@@ -275,6 +282,27 @@ func registerModID(res *Result, mod ModInfo) {
 	res.ModIDToFile[key] = mod.FileName
 }
 
+func lookupModFile(known map[string]string, modID string) (string, bool) {
+	key := strings.ToLower(modID)
+	if file, ok := known[key]; ok {
+		return file, true
+	}
+	// Forge mod ids use underscores while Fabric ids use hyphens. Connector
+	// translates one form to the other, so accept both when the exact id is
+	// not registered.
+	if alt := strings.ReplaceAll(key, "-", "_"); alt != key {
+		if file, ok := known[alt]; ok {
+			return file, true
+		}
+	}
+	if alt := strings.ReplaceAll(key, "_", "-"); alt != key {
+		if file, ok := known[alt]; ok {
+			return file, true
+		}
+	}
+	return "", false
+}
+
 func buildDependencies(res *Result) {
 	byFile := make(map[string]map[string]bool)
 	seenMissing := make(map[MissingDep]bool)
@@ -284,7 +312,7 @@ func buildDependencies(res *Result) {
 			if reservedModIDs[strings.ToLower(dep.ModID)] {
 				continue
 			}
-			target, ok := res.ModIDToFile[strings.ToLower(dep.ModID)]
+			target, ok := lookupModFile(res.ModIDToFile, dep.ModID)
 			if !ok {
 				if dep.Required {
 					missing := MissingDep{
@@ -461,8 +489,9 @@ type forgeMetadata struct {
 }
 
 type forgeMod struct {
-	ModID   string `toml:"modId"`
-	Version string `toml:"version"`
+	ModID    string   `toml:"modId"`
+	Version  string   `toml:"version"`
+	Provides []string `toml:"provides"`
 }
 
 type forgeDep struct {
@@ -472,7 +501,7 @@ type forgeDep struct {
 	Ordering     string `toml:"ordering"`
 }
 
-func parseForgeFile(f *zip.File, loader Loader, pathKey string, res *Result) []ModInfo {
+func parseForgeFile(f *zip.File, loader Loader, pathKey, fileName string, res *Result) []ModInfo {
 	data, err := readZipFile(f, maxEntrySize)
 	if err != nil {
 		res.Warnings = append(res.Warnings, Warning{
@@ -524,6 +553,12 @@ func parseForgeFile(f *zip.File, loader Loader, pathKey string, res *Result) []M
 				Required:     required,
 			})
 		}
+		for _, provided := range entry.Provides {
+			if provided == "" || strings.EqualFold(provided, entry.ModID) {
+				continue
+			}
+			registerModID(res, ModInfo{ModID: provided, FileName: fileName})
+		}
 		mods = append(mods, mod)
 	}
 	return mods
@@ -546,6 +581,11 @@ func forgeMetadataFromMap(raw map[string]any) forgeMetadata {
 		}
 		if value, ok := entry["version"].(string); ok {
 			mod.Version = value
+		}
+		for _, provided := range asAnySlice(entry["provides"]) {
+			if value, ok := provided.(string); ok {
+				mod.Provides = append(mod.Provides, value)
+			}
 		}
 		meta.Mods = append(meta.Mods, mod)
 	}
@@ -588,6 +628,12 @@ func asAnySlice(value any) []any {
 	case []any:
 		return slice
 	case []map[string]any:
+		out := make([]any, len(slice))
+		for i := range slice {
+			out[i] = slice[i]
+		}
+		return out
+	case []string:
 		out := make([]any, len(slice))
 		for i := range slice {
 			out[i] = slice[i]
