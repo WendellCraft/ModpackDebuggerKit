@@ -5,6 +5,8 @@ let projectModified = false;
 let projectFilePath = "";
 let currentTheme = "dark";
 let syncActive = false;
+let localScanActive = false;
+let localScanError = null;
 let testDialogActive = false;
 
 function log(message, level) {
@@ -126,6 +128,9 @@ async function updateUI() {
 // Event listeners
 window.runtime.EventsOn("log", function(data) {
     log(data.message, data.level);
+    if (localScanActive && data.level === "ERROR") {
+        localScanError = data.message;
+    }
 });
 
 window.runtime.EventsOn("test-group-prompt", function(data) {
@@ -148,11 +153,36 @@ window.runtime.EventsOn("test-fallback", function(message) {
 
 window.runtime.EventsOn("sync-progress", function(data) {
     var el = document.getElementById("sync-status-text");
-    if (el) el.textContent = "Syncing: " + data.current + "/" + data.total;
+    if (el) el.textContent = (localScanActive ? "Scanning: " : "Syncing: ") + data.current + "/" + data.total;
 });
 
 window.runtime.EventsOn("sync-complete", function() {
+    const wasLocalScan = localScanActive;
+    localScanActive = false;
     syncActive = false;
+
+    if (wasLocalScan) {
+        const scanError = localScanError;
+        localScanError = null;
+        const btn = document.getElementById("scan-local-btn");
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Scan Local Jars";
+        }
+        const syncBtn = document.getElementById("modrinth-sync-btn");
+        if (syncBtn) syncBtn.disabled = false;
+        const status = document.getElementById("sync-status");
+        if (status) status.remove();
+        if (document.getElementById("dep-list")) {
+            refreshDependencyList();
+        }
+        updateUI();
+        if (scanError) {
+            showError("Scan Failed", scanError);
+        }
+        return;
+    }
+
     if (document.getElementById("dep-list")) {
         closeModal();
         refreshDependencyList();
@@ -572,10 +602,13 @@ function showDependencyManager(deps) {
     let html = '<div class="dep-toolbar">';
     html += '<button class="btn btn-primary" onclick="showAddDependency()">Add Dependency</button>';
     html += '<button class="btn btn-danger" onclick="confirmDeleteAllDeps()">Delete All</button>';
-    html += '<button class="btn btn-success" onclick="startSync()">Modrinth Sync</button></div>';
+    html += '<button id="modrinth-sync-btn" class="btn btn-success" onclick="startSync()"' + (localScanActive ? ' disabled' : '') + '>Modrinth Sync</button>';
+    html += '<button id="scan-local-btn" class="btn btn-warning" onclick="startLocalScan()"' + (localScanActive || syncActive ? ' disabled' : '') + '>' + (localScanActive ? 'Scanning...' : 'Scan Local Jars') + '</button></div>';
 
     if (syncActive) {
         html += '<div id="sync-status"><span id="sync-status-text">Syncing Dependencies with Modrinth...</span><button class="btn btn-danger btn-sm" onclick="cancelSync()">Cancel Sync</button></div>';
+    } else if (localScanActive) {
+        html += '<div id="sync-status"><span id="sync-status-text">Scanning local jar metadata...</span></div>';
     }
 
     html += '<div id="dep-list" class="dep-list">';
@@ -647,6 +680,7 @@ async function confirmDeleteAllDeps() {
 }
 
 async function startSync() {
+    if (localScanActive) return;
     syncActive = true;
     try {
         await window.go.main.App.StartModrinthSync();
@@ -662,6 +696,44 @@ async function cancelSync() {
         await window.go.main.App.CancelSync();
     } catch (err) {
         console.error(err);
+    }
+}
+
+async function startLocalScan() {
+    if (localScanActive) return;
+    localScanActive = true;
+    localScanError = null;
+
+    const btn = document.getElementById("scan-local-btn");
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Scanning...";
+    }
+    const syncBtn = document.getElementById("modrinth-sync-btn");
+    if (syncBtn) syncBtn.disabled = true;
+    if (!document.getElementById("sync-status")) {
+        const toolbar = document.querySelector(".dep-toolbar");
+        if (toolbar) {
+            const status = document.createElement("div");
+            status.id = "sync-status";
+            status.innerHTML = '<span id="sync-status-text">Scanning local jar metadata...</span>';
+            toolbar.insertAdjacentElement("afterend", status);
+        }
+    }
+
+    try {
+        await window.go.main.App.StartLocalDepScan();
+    } catch (err) {
+        localScanActive = false;
+        localScanError = null;
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Scan Local Jars";
+        }
+        if (syncBtn) syncBtn.disabled = false;
+        const status = document.getElementById("sync-status");
+        if (status) status.remove();
+        await showError("Error", err);
     }
 }
 

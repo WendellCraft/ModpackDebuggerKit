@@ -3,6 +3,7 @@ module modpackdebuggerkit
 go 1.27.2
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	github.com/wailsapp/wails/v2 v2.17.0
 	golang.org/x/sys v0.46.0
 )
